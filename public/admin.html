@@ -741,7 +741,7 @@
   function onBoardToggle(n, isOpen) { if (isOpen) openBoardSet.add(n); else openBoardSet.delete(n); }
   function onSlotChange() { boardsDirty = true; refreshSlotOptions(false); }
 
-  // Each flat can be used on one terminal only: every dropdown lists "not connected", its own pick, and flats nobody else picked.
+  // A flat may use several terminals (2-3 inlet pipes): every dropdown lists "not connected", its own pick, and flats nobody else picked.
   function refreshSlotOptions(initial) {
     const sels = [...document.querySelectorAll('.board-ch')];
     const flats = layoutFlatList();
@@ -754,7 +754,6 @@
       const mine = current.get(s);
       let html = '<option value="">— not connected —</option>';
       flats.forEach(f => {
-        if (takenBy.has(f.value) && takenBy.get(f.value) !== s) return;
         html += `<option value="${esc(f.value)}">${esc(f.label)}</option>`;
       });
       if (mine && !known.has(mine)) { const [fl, ft] = mine.split('|'); html += `<option value="${esc(mine)}">${esc(floorLabel(fl))} · ${esc(ft)} (not in building list)</option>`; }
@@ -932,7 +931,7 @@
   // Layout (all floors + all flats) of the apartment being browsed, so floors/flats show even before owners sign up
   let navLayout = null, navLayoutApt = null;
   let navLinkTokens = {};   // `${floor}|${flat}` -> invite token
-  let navBoards = [], navAssignKey = null, navAssignBoard = null, navAssignSlot = null;
+  let navBoards = [], navSensorHealth = {}, navAssignOld = null, navAssignKey = null, navAssignBoard = null, navAssignSlot = null;
   async function loadNavLayout() {
     let apt = null;
     if (user.role === 'admin') apt = user.apartment || null;
@@ -953,6 +952,11 @@
     try {
       const d = await api('GET', '/api/boards?apartment=' + encodeURIComponent(navLayout.apartment));
       navBoards = d.boards || [];
+      try {
+        const s = await api('GET', '/api/sensors?apartment=' + encodeURIComponent(navLayout.apartment));
+        navSensorHealth = {};
+        (s.sensors || []).forEach(x => { navSensorHealth[x.sensor] = x; });
+      } catch (e2) { /* health is optional */ }
     } catch (e) { /* ignore */ }
   }
   // Existing unused invite links, so a generated link is still visible after a refresh
@@ -1096,7 +1100,7 @@
 
   function openFloor(floor) {
     floorsOpen = true;
-    navView = 'flats'; navFloor = floor; navAssignKey = null;
+    navView = 'flats'; navFloor = floor; navAssignKey = null; navAssignOld = null;
     renderNav();
     loadNavBoards().then(() => { if (navView === 'flats' && !navAssignKey) renderFlatsView(); });
   }
@@ -1183,43 +1187,61 @@
   }
 
   // ----- add a flat to this floor / assign a flat to a board terminal -----
-  function findAssignment(floor, flat) {
+  function findAssignments(floor, flat) {
+    const out = [];
     for (const b of navBoards) for (let i = 0; i < b.channels.length; i++) {
       const c = b.channels[i];
-      if (c && c.floor === floor && c.flat === flat) return { board: b.board_no, slot: i };
+      if (c && c.floor === floor && c.flat === flat) out.push({ board: b.board_no, slot: i });
     }
-    return null;
+    return out;
   }
   const selStyle = 'background:#0f172a; color:#fff; border:1px solid #334155; border-radius:6px; padding:5px 8px; font-size:12px;';
+  function sensorBadge(board, slot) {
+    const s = navSensorHealth[`b${board}t${slot + 1}`];
+    if (!s) return '';
+    if (s.status === 'ok') return ' <span style="color:#4ade80;">● OK</span>';
+    if (s.status === 'idle') return ` <span style="color:#fbbf24;">⚠ no flow ${s.idle_hours}h — check wire/sensor</span>`;
+    if (s.status === 'offline') return ' <span style="color:#f87171;">● board offline</span>';
+    return '';
+  }
+  // A flat can have several sensors (2-3 inlet pipes); the flat's usage is the sum of all of them.
   function navSensorRow(floor, flat) {
     const k = `${floor}|${flat}`, f = esc(floor), t = esc(flat);
-    const as = findAssignment(floor, flat);
-    const wrap = inner => `<div style="flex-basis:100%; margin-top:8px; display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; color:#94a3b8;">${inner}</div>`;
-    if (navAssignKey === k) {
-      const target = navBoards.find(b => b.board_no === navAssignBoard);
-      let slots = '';
-      if (target) target.channels.forEach((c, i) => {
-        const mine = as && as.board === target.board_no && as.slot === i;
-        if (!c || mine) slots += `<option value="${i}" ${navAssignSlot === i ? 'selected' : ''}>TB${i + 1}${mine ? ' (current)' : ''}</option>`;
-        else slots += `<option value="" disabled>TB${i + 1} — used by ${esc(c.flat)} (${esc(floorLabel(c.floor))})</option>`;
-      });
-      return wrap(`📟
+    const list = findAssignments(floor, flat);
+    const wrap = inner => `<div style="flex-basis:100%; margin-top:8px; font-size:12px; color:#94a3b8;">${inner}</div>`;
+    const line = inner => `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:4px;">${inner}</div>`;
+    if (navBoards.length === 0) return wrap('📟 No boards yet — set "Total boards" in Step 2 first.');
+    let html = list.length ? `📟 Sensors on this flat: <b style="color:#fff;">${list.length}</b> <span style="color:#64748b;">(usage = total of all)</span>` : '📟 No sensor assigned';
+    list.forEach(a => {
+      const editing = navAssignKey === k && navAssignOld && navAssignOld.board === a.board && navAssignOld.slot === a.slot;
+      if (editing) { html += navAssignForm(floor, flat); return; }
+      html += line(`<b style="color:#fff;">Board ${a.board} · TB${a.slot + 1}</b>${sensorBadge(a.board, a.slot)}
+        <button class="act limit" onclick="navAssignStart('${f}','${t}',${a.board},${a.slot})">Change</button>
+        <button class="act close" onclick="navAssignRemove('${f}','${t}',${a.board},${a.slot})">Remove</button>`);
+    });
+    if (navAssignKey === k && !navAssignOld) html += navAssignForm(floor, flat);
+    else if (navAssignKey !== k) html += line(`<button class="act open" onclick="navAssignStart('${f}','${t}')">${list.length ? '+ Add another sensor' : 'Assign sensor'}</button>`);
+    return wrap(html);
+  }
+  function navAssignForm(floor, flat) {
+    const target = navBoards.find(b => b.board_no === navAssignBoard);
+    let slots = '';
+    if (target) target.channels.forEach((c, i) => {
+      const mine = navAssignOld && navAssignOld.board === target.board_no && navAssignOld.slot === i;
+      if (!c || mine) slots += `<option value="${i}" ${navAssignSlot === i ? 'selected' : ''}>TB${i + 1}${mine ? ' (current)' : ''}</option>`;
+      else slots += `<option value="" disabled>TB${i + 1} — used by ${esc(c.flat)} (${esc(floorLabel(c.floor))})</option>`;
+    });
+    return `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:4px;">
         <select style="${selStyle}" onchange="navAssignBoardChange(this.value)">${navBoards.map(b => `<option value="${b.board_no}" ${b.board_no === navAssignBoard ? 'selected' : ''}>Board ${b.board_no}</option>`).join('')}</select>
         <select style="${selStyle}" onchange="navAssignSlot = parseInt(this.value, 10)">${slots || '<option value="">no free terminal</option>'}</select>
-        <button class="act open" onclick="navAssignSave('${f}','${t}')">Save</button>
-        <button class="act limit" onclick="navAssignCancel()">Cancel</button>`);
-    }
-    if (navBoards.length === 0) return wrap('📟 No boards yet — set "Total boards" in Step 2 first.');
-    if (as) return wrap(`📟 Sensor: <b style="color:#fff;">Board ${as.board} · TB${as.slot + 1}</b>
-        <button class="act limit" onclick="navAssignStart('${f}','${t}')">Change</button>
-        <button class="act close" onclick="navAssignRemove('${f}','${t}')">Remove</button>`);
-    return wrap(`📟 No sensor assigned <button class="act open" onclick="navAssignStart('${f}','${t}')">Assign sensor</button>`);
+        <button class="act open" onclick="navAssignSave('${esc(floor)}','${esc(flat)}')">Save</button>
+        <button class="act limit" onclick="navAssignCancel()">Cancel</button></div>`;
   }
-  function navAssignStart(floor, flat) {
-    const as = findAssignment(floor, flat);
+  function navAssignStart(floor, flat, board, slot) {
     navAssignKey = `${floor}|${flat}`;
-    if (as) { navAssignBoard = as.board; navAssignSlot = as.slot; }
+    if (board) { navAssignOld = { board, slot }; navAssignBoard = board; navAssignSlot = slot; }
     else {
+      navAssignOld = null;
       const b = navBoards.find(x => x.channels.some(c => !c)) || navBoards[0];
       navAssignBoard = b.board_no; navAssignSlot = b.channels.findIndex(c => !c);
     }
@@ -1229,32 +1251,32 @@
     navAssignBoard = parseInt(v, 10);
     const b = navBoards.find(x => x.board_no === navAssignBoard);
     navAssignSlot = b ? b.channels.findIndex(c => !c) : null;
+    if (b && navAssignOld && navAssignOld.board === navAssignBoard) navAssignSlot = navAssignOld.slot;
     renderFlatsView();
   }
-  function navAssignCancel() { navAssignKey = null; renderFlatsView(); }
+  function navAssignCancel() { navAssignKey = null; navAssignOld = null; renderFlatsView(); }
   async function navPostBoard(n, channels) { await api('POST', `/api/boards/${n}/channels`, { apartment: navLayout.apartment, channels }); }
   async function navAssignSave(floor, flat) {
     try {
       if (navAssignSlot === null || navAssignSlot === undefined || isNaN(navAssignSlot) || navAssignSlot < 0) throw new Error('This board has no free terminal. Choose another board.');
       const chans = {};
       navBoards.forEach(b => { chans[b.board_no] = b.channels.map(c => c ? { floor: c.floor, flat: c.flat } : null); });
-      const old = findAssignment(floor, flat);
+      const old = navAssignOld;
       if (old) chans[old.board][old.slot] = null;
       chans[navAssignBoard][navAssignSlot] = { floor, flat };
       if (old && old.board !== navAssignBoard) await navPostBoard(old.board, chans[old.board]);
       await navPostBoard(navAssignBoard, chans[navAssignBoard]);
-      navAssignKey = null;
+      navAssignKey = null; navAssignOld = null;
       await loadNavBoards();
       renderFlatsView();
     } catch (e) { alert(e.message); await loadNavBoards(); renderFlatsView(); }
   }
-  async function navAssignRemove(floor, flat) {
-    const old = findAssignment(floor, flat);
-    if (!old || !confirm(`Remove Flat ${flat} from Board ${old.board} · TB${old.slot + 1}?`)) return;
+  async function navAssignRemove(floor, flat, board, slot) {
+    if (!confirm(`Remove this sensor (Board ${board} · TB${slot + 1}) from Flat ${flat}?`)) return;
     try {
-      const chans = navBoards.find(b => b.board_no === old.board).channels.map(c => c ? { floor: c.floor, flat: c.flat } : null);
-      chans[old.slot] = null;
-      await navPostBoard(old.board, chans);
+      const chans = navBoards.find(b => b.board_no === board).channels.map(c => c ? { floor: c.floor, flat: c.flat } : null);
+      chans[slot] = null;
+      await navPostBoard(board, chans);
       await loadNavBoards();
       renderFlatsView();
     } catch (e) { alert(e.message); }
@@ -1624,16 +1646,24 @@
 
   // ---------------- PWA INSTALL PROMPT ----------------
   let deferredInstallPrompt = null;
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
-    document.getElementById('installBtn').classList.remove('hidden');
   });
+  window.addEventListener('appinstalled', () => { document.getElementById('installBtn').classList.add('hidden'); });
+  // Button is always visible unless the app is already installed (phones don't always fire the install event).
+  if (!isStandalone) document.getElementById('installBtn').classList.remove('hidden');
   function installApp() {
-    if (!deferredInstallPrompt) return;
-    deferredInstallPrompt.prompt();
-    deferredInstallPrompt = null;
-    document.getElementById('installBtn').classList.add('hidden');
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      deferredInstallPrompt = null;
+      return;
+    }
+    alert(isIOS
+      ? 'iPhone లో: Safari లో Share (⬆️) button నొక్కి "Add to Home Screen" ఎంచుకోండి.'
+      : 'Android లో: Chrome లో పైన ⋮ (3 dots) menu నొక్కి "Install app" లేదా "Add to Home screen" ఎంచుకోండి.');
   }
 
   // ---------------- REGISTER SERVICE WORKER (PWA) ----------------
