@@ -682,12 +682,15 @@ app.get("/api/health", (req, res) => { res.json({ status: "ok", time: new Date()
 app.post("/api/device/data/:apartment/:floor/:flat", ah(async (req, res) => {
   const { apartment, floor, flat } = req.params;
   const key = keyFor(apartment, floor, flat);
-  const { pulses, interval_seconds, valve_status } = req.body;
+  const { pulses, interval_seconds, valve_status, sensor } = req.body;
 
   const pulsesPerLiter = await dbGetCalibration(key);
   const intervalSec = interval_seconds || 30;
   const litersSinceLast = (Number(pulses) || 0) / pulsesPerLiter;
-  const flow_lpm = litersSinceLast / (intervalSec / 60);
+  const sensorLpm = litersSinceLast / (intervalSec / 60);
+
+  // Several sensors can feed one flat: flow = sum of every sensor that reported recently, total_liters keeps adding up.
+  const flow_lpm = trackSensor(apartment, floor, flat, key, sensor, Number(pulses) || 0, sensorLpm);
 
   const existing = await dbGetFlatData(key);
   const total_liters = (existing && existing.total_liters ? Number(existing.total_liters) : 0) + litersSinceLast;
@@ -752,6 +755,65 @@ app.get("/api/device/command/:apartment/:floor/:flat", (req, res) => {
   pendingCommands[key] = null;
   res.json({ command });
 });
+
+// ================= SENSOR HEALTH (flat with 1-3 sensors) =================
+// In-memory per-sensor state (a restart simply starts tracking again; nothing false is reported right after a restart).
+const SENSOR_IDLE_HOURS = Number(process.env.SENSOR_IDLE_HOURS) || 24;       // no pulses this long -> "check wire/sensor"
+const BOARD_OFFLINE_ALERT_MS = (Number(process.env.BOARD_OFFLINE_MINUTES) || 10) * 60 * 1000;
+const SENSOR_FLOW_FRESH_MS = 2 * 60 * 1000;
+const sensorState = new Map();   // `${aptKey}/${sensor}` -> { apartment, floor, flat, flatKey, sensor, lpm, lastData, lastPulse }
+const faultSent = new Set();
+
+function trackSensor(apartment, floor, flat, flatKey, sensor, pulses, lpm) {
+  const id = String(sensor || "single").slice(0, 20);
+  const k = `${boardKey(apartment)}/${id}`;
+  const now = Date.now();
+  const prev = sensorState.get(k);
+  const st = { apartment, floor, flat, flatKey, sensor: id, lpm, lastData: now, lastPulse: pulses > 0 ? now : (prev ? prev.lastPulse : now) };
+  sensorState.set(k, st);
+  if (pulses > 0 && faultSent.delete(`idle:${k}`)) {
+    dbInsertNotification(`${apartment}/_system/${id}`, "warning", `${apartment}: sensor ${id} on Flat ${flat} is sending flow again.`).catch(() => {});
+  }
+  let total = 0;
+  for (const [kk, v] of sensorState) {
+    if (v.flatKey === flatKey && now - v.lastData <= SENSOR_FLOW_FRESH_MS) total += v.lpm;
+  }
+  return total;
+}
+
+async function sensorHealthTick() {
+  const { data: boards } = await supabase.from("esp_boards").select("*");
+  const now = Date.now();
+  const online = new Map(); // `${aptKey}/${n}` -> bool
+  for (const b of boards || []) {
+    const k = `${b.apartment}/${b.board_no}`;
+    const isOnline = !!b.last_seen && now - new Date(b.last_seen).getTime() <= BOARD_OFFLINE_ALERT_MS;
+    online.set(k, isOnline);
+    const used = normalizeChannels(b.channels).filter(Boolean).length;
+    if (!used) continue;
+    const apt = (await dbGetLayout(b.apartment))?.apartment || b.apartment;
+    const flag = `off:${k}`;
+    if (!isOnline && b.last_seen && !faultSent.has(flag)) {
+      faultSent.add(flag);
+      await dbInsertNotification(`${apt}/_system/board${b.board_no}`, "danger", `${apt}: Board ${b.board_no} is offline (power, WiFi or wire problem). Its ${used} sensor(s) are not reporting.`);
+    } else if (isOnline && faultSent.delete(flag)) {
+      await dbInsertNotification(`${apt}/_system/board${b.board_no}`, "warning", `${apt}: Board ${b.board_no} is back online.`);
+    }
+  }
+  // sensors that report but never see any water
+  for (const [k, st] of sensorState) {
+    const m = /^b(\d+)t(\d+)$/.exec(st.sensor);
+    if (m && online.get(`${boardKey(st.apartment)}/${m[1]}`) === false) continue;     // board offline: already reported
+    const idleH = (now - st.lastPulse) / 3600000;
+    const flag = `idle:${k}`;
+    if (idleH >= SENSOR_IDLE_HOURS && !faultSent.has(flag)) {
+      faultSent.add(flag);
+      await dbInsertNotification(`${st.apartment}/_system/${st.sensor}`, "warning",
+        `${st.apartment}: sensor ${st.sensor} on Flat ${st.flat} has had no flow for ${Math.floor(idleH)}h. Check its wire/sensor (ignore if the flat/inlet is not in use).`);
+    }
+  }
+}
+setInterval(() => { sensorHealthTick().catch((e) => console.error("sensor health:", e.message)); }, 60 * 1000);
 
 // ================= ESP BOARDS + BUILDING LAYOUT =================
 // Admin describes the building once (floors -> flats), then maps each board's 8 sensor terminals (TB1..TB8)
@@ -1031,6 +1093,27 @@ app.get("/api/boards", requireAuth, requireAdmin, ah(async (req, res) => {
   res.json({ total_boards: total, boards: out });
 }));
 
+app.get("/api/sensors", requireAuth, requireAdmin, ah(async (req, res) => {
+  const apt = requestedApartment(req);
+  if (!apt) return res.status(400).json({ error: "apartment is required" });
+  if (!(await adminCanUseApartment(req.user, apt))) return res.status(403).json({ error: "Not your apartment" });
+  const apartment = await canonicalApartment(apt);
+  const rows = await dbGetBoards(apartment);
+  const now = Date.now(), out = [];
+  for (const b of rows) {
+    const online = !!b.last_seen && now - new Date(b.last_seen).getTime() <= BOARD_OFFLINE_ALERT_MS;
+    normalizeChannels(b.channels).forEach((c, i) => {
+      if (!c) return;
+      const id = `b${b.board_no}t${i + 1}`;
+      const st = sensorState.get(`${boardKey(apartment)}/${id}`);
+      const idleH = st ? (now - st.lastPulse) / 3600000 : 0;
+      const status = !online ? "offline" : (st && idleH >= SENSOR_IDLE_HOURS ? "idle" : "ok");
+      out.push({ sensor: id, board: b.board_no, tb: i + 1, floor: c.floor, flat: c.flat, status, idle_hours: Math.floor(idleH), last_data: st ? new Date(st.lastData).toISOString() : null });
+    });
+  }
+  res.json({ sensors: out });
+}));
+
 app.post("/api/boards/:board/channels", requireAuth, requireAdmin, ah(async (req, res) => {
   const boardNo = parseInt(req.params.board, 10);
   const apt = requestedApartment(req);
@@ -1041,23 +1124,7 @@ app.post("/api/boards/:board/channels", requireAuth, requireAdmin, ah(async (req
 
   const channels = normalizeChannels(req.body.channels);
 
-  // A flat can be wired to only one channel in the whole apartment
-  const seen = new Map();
-  for (let i = 0; i < channels.length; i++) {
-    const c = channels[i]; if (!c) continue;
-    const k = `${c.floor}/${c.flat}`;
-    if (seen.has(k)) return res.status(400).json({ error: `Flat ${k} is selected twice on this board (TB${seen.get(k) + 1} and TB${i + 1}).` });
-    seen.set(k, i);
-  }
-  const others = (await dbGetBoards(apartment)).filter((b) => b.board_no !== boardNo);
-  for (const b of others) {
-    const ch = normalizeChannels(b.channels);
-    for (let i = 0; i < ch.length; i++) {
-      if (ch[i] && seen.has(`${ch[i].floor}/${ch[i].flat}`)) {
-        return res.status(409).json({ error: `Flat ${ch[i].floor}/${ch[i].flat} is already assigned to Board ${b.board_no} (TB${i + 1}). Remove it there first.` });
-      }
-    }
-  }
+  // A flat may be wired to several channels (flats with 2-3 inlet pipes): their usage is added together.
 
   const existing = await dbGetBoard(apartment, boardNo);
   if (existing) await supabase.from("esp_boards").update({ channels }).eq("apartment", boardKey(apartment)).eq("board_no", boardNo);
@@ -1505,7 +1572,10 @@ app.post("/api/limits/:apartment/:floor/:flat", requireAuth, requireAdmin, ah(as
 
 app.get("/api/notifications", requireAuth, ah(async (req, res) => {
   if (req.user.role === "admin" || req.user.role === "super_admin") {
-    return res.json(await dbGetAdminNotifications());
+    const all = await dbGetAdminNotifications();
+    if (req.user.role === "super_admin") return res.json(all);
+    const myApt = boardKey(req.user.apartment || "");
+    return res.json(all.filter((n) => boardKey(String(n.key || "").split("/")[0]) === myApt));
   }
   const key = keyFor(req.user.apartment, req.user.floor, req.user.flat);
   res.json(await dbGetFlatNotifications(key));
